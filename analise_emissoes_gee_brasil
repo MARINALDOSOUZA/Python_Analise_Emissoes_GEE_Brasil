@@ -1,0 +1,666 @@
+"""
+Sistema de Consulta e Visualização de Emissões GEE
+Criador: marinaldosouza@gmail.com
+Compatibilidade: Python 3.12.X e Pandas 2.0+
+"""
+
+__author__ = "marinaldosouza@gmail.com"
+
+import os
+import urllib.request
+import pandas as pd
+from pathlib import Path
+import matplotlib.pyplot as plt
+import seaborn as sns
+
+# --- Configurações globais do sistema e Checagem de Diretório ---
+try:
+    import winreg
+    chave_registro = winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders")
+    caminho_area_trabalho_bruto, _ = winreg.QueryValueEx(chave_registro, "Desktop")
+    winreg.CloseKey(chave_registro)
+    CAMINHO_AREA_TRABALHO = Path(os.path.expandvars(caminho_area_trabalho_bruto))
+except Exception:
+    CAMINHO_AREA_TRABALHO = Path.home() / 'Desktop'
+
+# Cria a pasta de trabalho automaticamente caso não exista
+DIRETORIO_TRABALHO = CAMINHO_AREA_TRABALHO / 'Python_df'
+DIRETORIO_TRABALHO.mkdir(parents=True, exist_ok=True)
+
+# Definição dos caminhos dos arquivos
+URL_ARQUIVO = 'https://cdn3.gnarususercontent.com.br/2927-pandas-selecao-agrupamento-dados/1-SEEG10_GERAL-BR_UF_2022.10.27-FINAL-SITE.xlsx'
+CAMINHO_ARQUIVO_EXCEL = DIRETORIO_TRABALHO / 'SEEG10_GERAL-BR.xlsx'
+CAMINHO_ARQUIVO_CSV = DIRETORIO_TRABALHO / 'dados_transformados_melt.csv'
+NOME_ABA_ALVO = 'GEE Estados'
+
+
+# --- Funções Utilitárias e de Formatação ---
+
+def formatar_numero_br(valor) -> str:
+    """Formata números para o padrão brasileiro (ex: 1.234.567,89)."""
+    if pd.isna(valor):
+        return "NaN"
+    try:
+        # Formata no padrão US e depois faz a substituição dupla (Ponto <-> Vírgula)
+        return f"{float(valor):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
+    except (ValueError, TypeError):
+        return str(valor)
+
+# --- Funções de Gerenciamento, Carregamento e Pré-processamento ---
+
+def baixar_arquivo_com_permissao(url: str, caminho_destino: Path):
+    """
+    Realiza o download do arquivo simulando um navegador real para evitar o erro 403 Forbidden.
+    """
+    requisicao = urllib.request.Request(
+        url, 
+        headers={'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36'}
+    )
+    with urllib.request.urlopen(requisicao) as resposta, open(caminho_destino, 'wb') as arquivo_saida:
+        arquivo_saida.write(resposta.read())
+
+def gerenciar_arquivo_excel(url: str, caminho_destino: Path) -> bool:
+    """
+    Verifica se o arquivo existe. Se existir, pergunta se deseja atualizar.
+    Se não existir, baixa automaticamente.
+    Retorna True se um novo download foi feito, False caso contrário.
+    """
+    download_realizado = False
+    
+    if caminho_destino.exists():
+        resposta = input(f"\nO arquivo '{caminho_destino.name}' já existe na pasta.\nDeseja atualizá-lo (baixar novamente)? (s/n): ").strip().lower()
+        if resposta == 's':
+            print(f"Atualizando arquivo a partir de: {url} ...")
+            try:
+                baixar_arquivo_com_permissao(url, caminho_destino)
+                print("Arquivo atualizado com sucesso!")
+                download_realizado = True
+            except Exception as erro:
+                raise Exception(f'Erro ao tentar atualizar o arquivo Excel: {erro}')
+        else:
+            print("Usando o arquivo Excel existente.")
+    else:
+        print(f"Arquivo não encontrado localmente.\nCriando pasta e baixando de: {url} ...")
+        try:
+            baixar_arquivo_com_permissao(url, caminho_destino)
+            print("Download concluído com sucesso!")
+            download_realizado = True
+        except Exception as erro:
+            raise Exception(f'Erro ao tentar baixar o arquivo Excel: {erro}')
+            
+    return download_realizado
+
+
+def carregar_dados_excel(caminho: Path, nome_aba: str) -> pd.DataFrame:
+    """
+    Carrega dados de um arquivo Excel.
+    """
+    print(f'Carregando dados do Excel de: {caminho} (aba: {nome_aba})...')
+    try:
+        return pd.read_excel(caminho, sheet_name=nome_aba)
+    except FileNotFoundError:
+        raise FileNotFoundError(f'Erro: O arquivo Excel não foi encontrado em: {caminho}.')
+    except Exception as erro:
+        raise Exception(f'Erro inesperado ao carregar o Excel: {erro}')
+
+def transformar_dataframe_para_formato_longo(df_entrada: pd.DataFrame) -> pd.DataFrame:
+    """
+    Transforma o DataFrame de formato largo (colunas de ano) para longo,
+    mantendo rigorosamente os nomes das colunas originais.
+    """
+    print('Transformando dados de formato largo para longo...')
+    
+    colunas_ano = [coluna for coluna in df_entrada.columns if isinstance(coluna, int) or (isinstance(coluna, str) and str(coluna).isdigit() and len(str(coluna)) == 4)]
+    if not colunas_ano:
+        raise ValueError('Nenhuma coluna de ano válida detectada para transformação.')
+
+    variaveis_identificacao = [
+        'Nível 1 - Setor', 'Nível 2', 'Nível 3', 'Nível 4', 'Nível 5', 'Nível 6',
+        'Emissão / Remoção / Bunker', 'Gás', 'Estado', 'Atividade Econômica', 'Produto'
+    ]
+    variaveis_identificacao_existentes = [coluna for coluna in variaveis_identificacao if coluna in df_entrada.columns]
+
+    df_longo = df_entrada.melt(
+        id_vars=variaveis_identificacao_existentes,
+        value_vars=colunas_ano,
+        var_name='Ano',
+        value_name='Emissões_Ano'
+    )
+    
+    df_longo['Ano'] = pd.to_numeric(df_longo['Ano'], errors='coerce').astype('Int64')
+    df_longo['Emissões_Ano'] = pd.to_numeric(df_longo['Emissões_Ano'], errors='coerce')
+    
+    return df_longo
+
+def limpar_e_otimizar_dataframe(df_entrada: pd.DataFrame) -> pd.DataFrame:
+    """
+    Seleciona colunas relevantes e remove linhas com nulos idêntico ao original.
+    """
+    print('Limpando e otimizando tipos de dados...')
+    colunas_relevantes = [
+        'Estado', 'Nível 1 - Setor', 'Atividade Econômica', 'Gás', 'Ano', 'Emissões_Ano'
+    ]
+    
+    df_limpo = df_entrada[[coluna for coluna in colunas_relevantes if coluna in df_entrada.columns]].copy()
+
+    linhas_originais = len(df_limpo)
+    subconjunto_obrigatorio = ['Ano', 'Emissões_Ano', 'Nível 1 - Setor', 'Atividade Econômica', 'Gás', 'Estado']
+    colunas_para_verificar = [coluna for coluna in subconjunto_obrigatorio if coluna in df_limpo.columns]
+    
+    df_limpo = df_limpo.dropna(subset=colunas_para_verificar)
+    
+    linhas_removidas = linhas_originais - len(df_limpo)
+    if linhas_removidas > 0:
+        print(f'Removidas {linhas_removidas} linhas com valores nulos em colunas essenciais.')
+
+    for coluna in ['Estado', 'Nível 1 - Setor', 'Atividade Econômica', 'Gás']:
+        if coluna in df_limpo.columns:
+            df_limpo[coluna] = df_limpo[coluna].astype('category')
+            
+    return df_limpo
+
+def carregar_ou_processar_dados(url_excel: str, caminho_excel: Path, nome_aba: str, caminho_csv: Path) -> pd.DataFrame:
+    """
+    Fluxo principal: Checa/baixa Excel -> Tenta cache CSV -> Processa se necessário.
+    """
+    arquivo_foi_baixado = gerenciar_arquivo_excel(url_excel, caminho_excel)
+    
+    if arquivo_foi_baixado and caminho_csv.exists():
+        caminho_csv.unlink()
+        print("Cache CSV anterior removido para processar os novos dados.")
+
+    if caminho_csv.exists():
+        try:
+            print(f'Tentando carregar dados de: {caminho_csv} (cache)...')
+            df_cache = pd.read_csv(caminho_csv)
+            
+            df_cache['Ano'] = pd.to_numeric(df_cache['Ano'], errors='coerce').astype('Int64')
+            df_cache['Emissões_Ano'] = pd.to_numeric(df_cache['Emissões_Ano'], errors='coerce')
+            for coluna in ['Estado', 'Nível 1 - Setor', 'Atividade Econômica', 'Gás']:
+                if coluna in df_cache.columns:
+                    df_cache[coluna] = df_cache[coluna].astype('category')
+            
+            print(f'Dados carregados com sucesso de: {caminho_csv}.')
+            return df_cache
+        except (pd.errors.EmptyDataError, ValueError, FileNotFoundError, Exception) as erro:
+            print(f'Erro ao carregar o CSV existente ({erro}). Recarregando do Excel.')
+
+    print(f'Processando dados do arquivo Excel...')
+    df_excel = carregar_dados_excel(caminho_excel, nome_aba)
+    df_longo = transformar_dataframe_para_formato_longo(df_excel)
+    df_final = limpar_e_otimizar_dataframe(df_longo)
+    
+    try:
+        df_final.to_csv(caminho_csv, index=False)
+        print(f'Dados transformados e salvos com sucesso como: {caminho_csv}.')
+    except IOError as erro:
+        print(f'Erro de E/S ao tentar salvar o arquivo CSV: {erro}.')
+        raise 
+
+    return df_final
+
+
+# --- Funções de Interação com o Usuário ---
+
+def obter_valores_unicos_ordenados(df_alvo: pd.DataFrame, coluna: str, nome_exibicao: str) -> list:
+    if coluna not in df_alvo.columns:
+        print(f"Erro: Coluna '{coluna}' não encontrada no DataFrame.")
+        return []
+
+    valores_unicos = sorted(df_alvo[coluna].dropna().unique().tolist())
+    if not valores_unicos:
+        print(f'Nenhum(a) {nome_exibicao.lower()} disponível. Verifique os dados.')
+        return []
+
+    print(f'\n--- {nome_exibicao}s disponíveis ---')
+    for indice, valor in enumerate(valores_unicos):
+        print(f'{indice}: {valor}')
+    return valores_unicos
+
+def obter_selecao_usuario(valores_disponiveis: list, mensagem: str, permitir_multiplos: bool = True) -> list:
+    entrada_usuario = input(mensagem).strip()
+    if not entrada_usuario:
+        return valores_disponiveis if permitir_multiplos else []
+
+    try:
+        indices_escolhidos = [int(indice.strip()) for indice in entrada_usuario.split(',') if indice.strip()]
+        
+        valores_selecionados = []
+        for indice in indices_escolhidos:
+            if 0 <= indice < len(valores_disponiveis):
+                valores_selecionados.append(valores_disponiveis[indice])
+            else:
+                print(f'Aviso: Índice "{indice}" fora do intervalo válido. Ignorando.')
+
+        if not valores_selecionados:
+            print('Nenhum item válido selecionado. Digite índices válidos.')
+            return []
+            
+        if not permitir_multiplos and len(valores_selecionados) > 1:
+            print('Erro: Apenas um item pode ser selecionado para esta opção.')
+            return []
+            
+        return valores_selecionados
+    except ValueError:
+        print('Erro: Entrada inválida. Digite números inteiros ou índices válidos separados por vírgula.')
+        return []
+
+def obter_selecao_ano(anos_disponiveis: list, mensagem: str) -> list:
+    entrada_usuario = input(mensagem).strip()
+    if not entrada_usuario:
+        return anos_disponiveis
+
+    try:
+        anos_selecionados = []
+        if ':' in entrada_usuario:
+            inicio_str, fim_str = entrada_usuario.split(':')
+            valor_inicio = int(inicio_str.strip())
+            valor_fim = int(fim_str.strip())
+
+            if 0 <= valor_inicio < len(anos_disponiveis) and 0 <= valor_fim < len(anos_disponiveis) and valor_inicio <= valor_fim:
+                print(f"Interpretando '{entrada_usuario}' como intervalo de ÍNDICES.")
+                anos_selecionados = [anos_disponiveis[indice] for indice in range(valor_inicio, valor_fim + 1)]
+            elif anos_disponiveis and min(anos_disponiveis) <= valor_inicio <= max(anos_disponiveis) and min(anos_disponiveis) <= valor_fim <= max(anos_disponiveis) and valor_inicio <= valor_fim:
+                print(f"Interpretando '{entrada_usuario}' como intervalo de ANOS LITERAIS.")
+                anos_selecionados = [ano for ano in anos_disponiveis if valor_inicio <= ano <= valor_fim]
+            else:
+                print(f'Erro: Intervalo "{entrada_usuario}" inválido. Verifique os valores ou o formato.')
+                return []
+        else:
+            partes_entrada = [parte.strip() for parte in entrada_usuario.split(',') if parte.strip()]
+            anos_potenciais_literais = [int(parte) for parte in partes_entrada if parte.isdigit()]
+            
+            if len(anos_potenciais_literais) == len(partes_entrada) and all(ano in anos_disponiveis for ano in anos_potenciais_literais):
+                print(f"Interpretando '{entrada_usuario}' como ANOS LITERAIS.")
+                anos_selecionados = anos_potenciais_literais
+            else:
+                print(f"Interpretando '{entrada_usuario}' como ÍNDICES.")
+                indices = []
+                for parte in partes_entrada:
+                    try:
+                        indice_numero = int(parte)
+                        if 0 <= indice_numero < len(anos_disponiveis):
+                            indices.append(indice_numero)
+                        else:
+                            print(f'Aviso: Índice "{parte}" fora do intervalo válido. Ignorando.')
+                    except ValueError:
+                        print(f'Aviso: Entrada inválida "{parte}". Ignorando.')
+                
+                anos_selecionados = [anos_disponiveis[indice] for indice in indices]
+
+        if not anos_selecionados:
+            print(f'Nenhum ano válido encontrado para a seleção "{entrada_usuario}".')
+            return []
+        return anos_selecionados
+
+    except ValueError as erro:
+        print(f'Erro na seleção de anos: {erro}. Verifique o formato da entrada.')
+        return []
+    except Exception as erro:
+        print(f'Ocorreu um erro inesperado ao processar a seleção de anos: {erro}')
+        return []
+
+
+# --- Funções de Exibição de Dados e Gráficos ---
+
+def exibir_dataframe_paginado(df_para_exibir: pd.DataFrame, coluna_ordenacao: str = 'Emissões_Ano'):
+    total_linhas = len(df_para_exibir)
+    if total_linhas == 0:
+        print("Não há linhas para exibir após os filtros.")
+        return
+
+    linhas_padrao_para_exibir = 100
+
+    while True:
+        try:
+            mensagem_linhas = (f'Digite: ENTER para as primeiras {linhas_padrao_para_exibir} linhas, '
+                               f'um número para exibir as N primeiras, ou "inicio:fim" para um intervalo (ex: 1:100): ')
+            entrada_linhas = input(mensagem_linhas).strip()
+
+            linha_inicio, linha_fim = 0, total_linhas
+
+            if not entrada_linhas:
+                linha_fim = min(linhas_padrao_para_exibir, total_linhas)
+            elif ':' in entrada_linhas:
+                partes = entrada_linhas.split(':')
+                if len(partes) == 2:
+                    entrada_inicio, entrada_fim = partes[0].strip(), partes[1].strip()
+                    linha_inicio = int(entrada_inicio) - 1 if entrada_inicio else 0
+                    linha_fim = int(entrada_fim) if entrada_fim else total_linhas
+                else:
+                    print('Formato de intervalo inválido. Use "inicio:fim", "inicio:" ou ":fim".')
+                    continue
+            else:
+                num_linhas = int(entrada_linhas)
+                if num_linhas <= 0:
+                    print('O número de linhas deve ser maior que zero.')
+                    continue
+                linha_fim = min(num_linhas, total_linhas)
+
+            if not (0 <= linha_inicio < total_linhas and linha_inicio < linha_fim):
+                print(f'Intervalo inválido. Linha inicial deve ser >= 1 e <= {total_linhas}, e linha final maior que a inicial.')
+                continue
+            
+            if linha_fim > total_linhas:
+                linha_fim = total_linhas
+
+            print(f'\n--- Exibindo linhas de {linha_inicio + 1} a {linha_fim} (ordenadas por {coluna_ordenacao} decrescente) ---')
+            
+            df_exibicao_ordenado = df_para_exibir.sort_values(by=coluna_ordenacao, ascending=False).iloc[linha_inicio:linha_fim].copy()
+            
+            # --- OTIMIZAÇÃO: Aplica formatação PT-BR nas exibições detalhadas ---
+            if 'Emissões_Ano' in df_exibicao_ordenado.columns:
+                df_exibicao_ordenado['Emissões_Ano'] = df_exibicao_ordenado['Emissões_Ano'].apply(formatar_numero_br)
+                
+            print(df_exibicao_ordenado.to_string(index=False))
+            break
+        except ValueError:
+            print('Entrada inválida. Digite números inteiros ou um formato de intervalo válido.')
+        except Exception as erro:
+            print(f'Ocorreu um erro inesperado na paginação: {erro}')
+
+
+def exibir_estatisticas_validade(df_estatistica: pd.DataFrame, coluna_para_validade: str = 'Emissões_Ano'):
+    linhas_originais = len(df_estatistica)
+    linhas_validas = df_estatistica[coluna_para_validade].notna().sum()
+    linhas_invalidas = linhas_originais - linhas_validas
+
+    print('\n--- Estatísticas de Validade Geral do DataFrame ---')
+    print(f'Total de linhas carregadas: {linhas_originais}')
+    print(f'Linhas com \'{coluna_para_validade}\' válidas: {linhas_validas}')
+    print(f'Linhas com \'{coluna_para_validade}\' nulas/inválidas (desconsideradas): {linhas_invalidas}')
+
+    if linhas_originais > 0:
+        perc_validas = (linhas_validas / linhas_originais) * 100
+        print(f'Porcentagem de linhas válidas: {perc_validas:.2f}%')
+    else:
+        print('Não há dados para calcular porcentagens.')
+
+def _obter_segmento_dataframe_filtrado(df_segmento: pd.DataFrame, coluna_filtro: str, nome_exibicao: str, permitir_multiplos: bool = True) -> tuple[pd.DataFrame, list]:
+    valores_disponiveis = obter_valores_unicos_ordenados(df_segmento, coluna_filtro, nome_exibicao)
+    if not valores_disponiveis:
+        return pd.DataFrame(), []
+
+    mensagem_filtro = f'Digite os índices d{"" if permitir_multiplos else "o"}s {nome_exibicao.lower()}s desejados (separados por vírgula), ou ENTER para {"todos" if permitir_multiplos else "este"}: '
+    valores_escolhidos = obter_selecao_usuario(valores_disponiveis, mensagem_filtro, permitir_multiplos=permitir_multiplos)
+    
+    if not valores_escolhidos:
+        return pd.DataFrame(), []
+
+    resultado_df_filtrado = df_segmento[df_segmento[coluna_filtro].isin(valores_escolhidos)].copy()
+    print(f'\nDados filtrados para {nome_exibicao}s: {valores_escolhidos}')
+
+    return resultado_df_filtrado, valores_escolhidos
+
+
+# --- Opções do Menu Principal ---
+
+def visao_geral_estados(df_visao: pd.DataFrame):
+    """
+    Exibe a visão geral das emissões por Estado utilizando Otimização de Escala (Milhões) e Formatação BR.
+    """
+    print('\n--- Visão Geral: Emissões por Estado ---')
+    if 'Estado' not in df_visao.columns:
+        print("A coluna 'Estado' não foi encontrada no DataFrame. Verifique a fonte de dados.")
+        return
+
+    soma_media_emissoes = df_visao.groupby('Estado', observed=True)['Emissões_Ano'].agg(
+        Soma_Emissoes='sum',
+        Media_Emissoes='mean'
+    ).reset_index()
+
+    soma_media_emissoes = soma_media_emissoes.sort_values(by='Soma_Emissoes', ascending=False)
+
+    if soma_media_emissoes.empty:
+        print("Nenhum dado de emissão encontrado para os Estados.")
+        return
+
+    # --- OTIMIZAÇÃO DE VISUALIZAÇÃO DE GRANDEZAS (REDUZ CARGA COGNITIVA) ---
+    soma_media_emissoes['Soma_Emissoes (Milhões)'] = soma_media_emissoes['Soma_Emissoes'] / 1_000_000
+    soma_media_emissoes['Media_Emissoes (Milhões)'] = soma_media_emissoes['Media_Emissoes'] / 1_000_000
+    
+    df_exibicao = soma_media_emissoes[['Estado', 'Soma_Emissoes (Milhões)', 'Media_Emissoes (Milhões)']].copy()
+
+    # Aplica o padrão brasileiro de numeração
+    for coluna in ['Soma_Emissoes (Milhões)', 'Media_Emissoes (Milhões)']:
+        df_exibicao[coluna] = df_exibicao[coluna].apply(formatar_numero_br)
+
+    print(df_exibicao.to_string(index=False))
+
+def consulta_detalhada(df_consulta: pd.DataFrame):
+    df_atual = df_consulta.copy()
+
+    df_atual, estados_escolhidos = _obter_segmento_dataframe_filtrado(df_atual, 'Estado', 'Estado')
+    if df_atual.empty: return
+
+    df_atual, setores_escolhidos = _obter_segmento_dataframe_filtrado(df_atual, 'Nível 1 - Setor', 'Setor (Nível 1)')
+    if df_atual.empty: return
+
+    anos_disponiveis = obter_valores_unicos_ordenados(df_atual, 'Ano', 'Ano')
+    if not anos_disponiveis: return
+    
+    anos_escolhidos = obter_selecao_ano(anos_disponiveis,
+                                      'Digite os anos desejados (ex: "2000,2005" para anos específicos, "42:46" para intervalo de índices, ou "2000:2010" para intervalo de anos), ou ENTER para todos: ')
+    if not anos_escolhidos:
+        print('Nenhum ano válido selecionado. Retornando ao menu.')
+        return
+    df_atual = df_atual[df_atual['Ano'].isin(anos_escolhidos)].copy()
+    print(f'Dados filtrados para Anos: {anos_escolhidos}')
+
+    df_atual, gases_escolhidos = _obter_segmento_dataframe_filtrado(df_atual, 'Gás', 'Gás')
+    if df_atual.empty: return
+
+    df_atual = df_atual.dropna(subset=['Emissões_Ano'])
+    if df_atual.empty:
+        print('Nenhum dado válido encontrado para esta combinação de filtros.')
+        return
+
+    print('\n--- Resultados Detalhados por Estado (Soma de Emissões e Describe()) ---')
+
+    soma_emissao_por_estado = df_atual.groupby('Estado', observed=True)['Emissões_Ano'].sum().reset_index()
+    soma_emissao_por_estado = soma_emissao_por_estado.rename(columns={'Emissões_Ano': 'Emissões_Totais'})
+    soma_emissao_por_estado = soma_emissao_por_estado.sort_values(by='Emissões_Totais', ascending=False)
+
+    resultados_descritivos = []
+    for nome_estado in soma_emissao_por_estado['Estado']:
+        df_estado = df_atual[df_atual['Estado'] == nome_estado].copy()
+        if not df_estado.empty:
+            dados_descritivos = df_estado['Emissões_Ano'].describe().to_frame(name=nome_estado).T
+            resultados_descritivos.append(dados_descritivos)
+
+    if resultados_descritivos:
+        df_descritivo_combinado = pd.concat(resultados_descritivos)
+        df_saida_final = pd.merge(soma_emissao_por_estado, 
+                                   df_descritivo_combinado.reset_index().rename(columns={'index': 'Estado'}), 
+                                   on='Estado', 
+                                   how='left')
+
+        colunas_organizadas = ['Estado', 'Emissões_Totais'] + [coluna for coluna in df_saida_final.columns if coluna not in ['Estado', 'Emissões_Totais']]
+        df_saida_final = df_saida_final[colunas_organizadas]
+
+        # --- OTIMIZAÇÃO: Aplica formatação PT-BR em todas as colunas de métricas descritivas ---
+        for coluna in df_saida_final.columns:
+            if df_saida_final[coluna].dtype in ['float64', 'float32'] or coluna == 'Emissões_Totais':
+                df_saida_final[coluna] = df_saida_final[coluna].apply(formatar_numero_br)
+
+        print(df_saida_final.to_string(index=False))
+    else:
+        print("Nenhum dado para gerar estatísticas descritivas ou soma para os Estados selecionados.")
+
+def plotar_evolucao_geral(df_estado_plot: pd.DataFrame, nome_estado: str):
+    emissao_total_por_ano = df_estado_plot.groupby('Ano', observed=True)['Emissões_Ano'].sum().reset_index()
+    emissao_total_por_ano = emissao_total_por_ano.sort_values(by='Ano')
+
+    if emissao_total_por_ano.empty:
+        print(f'Nenhuma emissão total encontrada para o Estado "{nome_estado}" ao longo dos anos.')
+        return
+
+    plt.figure(figsize=(12, 7))
+    sns.lineplot(x='Ano', y='Emissões_Ano', data=emissao_total_por_ano, marker='o', linewidth=2, color='blue', label='Emissão Total')
+
+    media_emissao = emissao_total_por_ano['Emissões_Ano'].mean()
+    plt.axhline(y=media_emissao, color='orange', linestyle='--', label=f'Média Geral: {media_emissao:,.2f}')
+
+    indice_pico_emissao = emissao_total_por_ano['Emissões_Ano'].idxmax()
+    ano_pico_emissao = emissao_total_por_ano.loc[indice_pico_emissao, 'Ano']
+    valor_pico_emissao = emissao_total_por_ano.loc[indice_pico_emissao, 'Emissões_Ano']
+    
+    plt.plot(ano_pico_emissao, valor_pico_emissao, 'o', markersize=8, color='black', label=f'Pico: {valor_pico_emissao:,.2f} ({ano_pico_emissao})')
+
+    plt.xlabel('Ano')
+    plt.ylabel('Emissões (toneladas CO2e)')
+    plt.title(f'Evolução Geral das Emissões no Estado: {nome_estado}')
+    plt.xticks(emissao_total_por_ano['Ano'].unique(), rotation=45, ha='right')
+    plt.grid(True, linestyle='--', alpha=0.6)
+    plt.legend()
+    plt.tight_layout()
+    plt.show()
+
+def plotar_evolucao_atividade(df_estado_plot: pd.DataFrame, nome_estado: str):
+    df_atividades = df_estado_plot.dropna(subset=['Atividade Econômica'])
+    if df_atividades.empty:
+        print(f'Nenhum dado de atividade econômica válido encontrado para o Estado "{nome_estado}".')
+        return
+
+    atividades_disponiveis = obter_valores_unicos_ordenados(df_atividades, 'Atividade Econômica', 'Atividade Econômica')
+    if not atividades_disponiveis: return
+
+    atividades_escolhidas = obter_selecao_usuario(atividades_disponiveis,
+                                           'Digite os índices das Atividades Econômicas desejadas (separadas por vírgula), ou ENTER para selecionar TODAS: ',
+                                           permitir_multiplos=True)
+    if not atividades_escolhidas:
+        print('Nenhuma Atividade Econômica válida selecionada. Retornando ao menu de gráficos.')
+        return
+
+    df_plotagem = df_atividades[df_atividades['Atividade Econômica'].isin(atividades_escolhidas)].copy()
+
+    if df_plotagem.empty:
+        print(f'Nenhum dado encontrado para as atividades selecionadas no Estado "{nome_estado}".')
+        return
+
+    emissao_por_ano_atividade = df_plotagem.groupby(['Ano', 'Atividade Econômica'], observed=True)['Emissões_Ano'].sum().reset_index()
+    emissao_por_ano_atividade = emissao_por_ano_atividade.sort_values(by='Ano')
+
+    if emissao_por_ano_atividade.empty:
+        print(f'Nenhuma emissão encontrada para as atividades selecionadas no Estado "{nome_estado}" ao longo dos anos.')
+        return
+
+    plt.figure(figsize=(15, 8))
+    sns.lineplot(x='Ano', y='Emissões_Ano', hue='Atividade Econômica', data=emissao_por_ano_atividade, marker='o', linewidth=2)
+
+    marcadores_personalizados = []
+    rotulos_personalizados = []
+
+    marcadores_atuais, rotulos_atuais = plt.gca().get_legend_handles_labels()
+    marcadores_personalizados.extend(marcadores_atuais)
+    rotulos_personalizados.extend(rotulos_atuais)
+
+    for atividade in atividades_escolhidas:
+        df_atividade_unica = emissao_por_ano_atividade[emissao_por_ano_atividade['Atividade Econômica'] == atividade]
+        if not df_atividade_unica.empty:
+            media_atividade = df_atividade_unica['Emissões_Ano'].mean()
+            marcador_media, = plt.plot(df_atividade_unica['Ano'].iloc[0], media_atividade,
+                                    's', markersize=7, color='orange', alpha=0.7,
+                                    label=f'Média {atividade}')
+            marcadores_personalizados.append(marcador_media)
+            rotulos_personalizados.append(f'Média {atividade}')
+            
+            plt.plot(df_atividade_unica['Ano'], [media_atividade] * len(df_atividade_unica),
+                     linestyle=':', color='orange', alpha=0.5, zorder=0)
+
+            indice_pico_atividade = df_atividade_unica['Emissões_Ano'].idxmax()
+            ano_pico_atividade = df_atividade_unica.loc[indice_pico_atividade, 'Ano']
+            valor_pico_atividade = df_atividade_unica.loc[indice_pico_atividade, 'Emissões_Ano']
+            marcador_pico, = plt.plot(ano_pico_atividade, valor_pico_atividade, 'D', markersize=7, color='black', alpha=0.7,
+                                    label=f'Pico {atividade}')
+            marcadores_personalizados.append(marcador_pico)
+            rotulos_personalizados.append(f'Pico {atividade}')
+            
+    elementos_legenda_unicos = {}
+    for marcador, rotulo in zip(marcadores_personalizados, rotulos_personalizados):
+        if rotulo not in elementos_legenda_unicos:
+            elementos_legenda_unicos[rotulo] = marcador
+
+    plt.xlabel('Ano')
+    plt.ylabel('Emissões (toneladas CO2e)')
+    plt.title(f'Evolução das Emissões por Atividade Econômica no Estado: {nome_estado}')
+    plt.xticks(emissao_por_ano_atividade['Ano'].unique(), rotation=45, ha='right')
+    plt.grid(True, linestyle='--', alpha=0.6)
+    plt.legend(elementos_legenda_unicos.values(), elementos_legenda_unicos.keys(),
+               title='Atividade Econômica & Detalhes', bbox_to_anchor=(1.05, 1), loc='upper left')
+    plt.tight_layout()
+    plt.show()
+
+def graficos_por_estado(df_base: pd.DataFrame):
+    if 'Estado' not in df_base.columns:
+        print("A coluna 'Estado' não foi encontrada no DataFrame. Verifique a fonte de dados.")
+        return
+
+    estados_disponiveis = obter_valores_unicos_ordenados(df_base, 'Estado', 'Estado')
+    if not estados_disponiveis: return
+
+    lista_estado_escolhido = obter_selecao_usuario(estados_disponiveis,
+                                           'Digite o índice do Estado desejado para o gráfico (APENAS UM): ',
+                                           permitir_multiplos=False)
+    if not lista_estado_escolhido: return
+    estado_escolhido = lista_estado_escolhido[0]
+
+    df_estado = df_base[df_base['Estado'] == estado_escolhido].copy()
+    df_estado = df_estado.dropna(subset=['Emissões_Ano', 'Ano'])
+
+    if df_estado.empty:
+        print(f'Nenhum dado válido encontrado para o Estado "{estado_escolhido}" para gerar o gráfico.')
+        return
+
+    while True:
+        print(f'\n--- Opções de Gráfico para o Estado: {estado_escolhido} ---')
+        print('1 - Gráfico Geral de Evolução (Média e Pico)')
+        print('2 - Gráfico por Atividade Econômica (Média e Pico por Atividade)')
+        print('0 - Voltar ao Menu Principal')
+
+        opcao_grafico = input('Digite o número da opção desejada: ').strip()
+
+        if opcao_grafico == '1':
+            plotar_evolucao_geral(df_estado, estado_escolhido)
+        elif opcao_grafico == '2':
+            plotar_evolucao_atividade(df_estado, estado_escolhido)
+        elif opcao_grafico == '0':
+            print('Voltando ao Menu Principal.')
+            break
+        else:
+            print('Opção inválida. Digite 1, 2 ou 0.')
+
+# --- Função de Menu Principal ---
+
+def exibir_menu(df_menu: pd.DataFrame):
+    while True:
+        print('\n====== MENU DE CONSULTA E VISUALIZAÇÃO DE EMISSÕES ======')
+        print('1 - Visão geral (Estados: Média e Soma de Emissões)')
+        print('2 - Consulta Detalhada')
+        print('3 - Gráficos por Estado')
+        print('0 - Sair do Programa')
+
+        opcao = input('Digite o número da opção desejada: ').strip()
+        if opcao == '1':
+            visao_geral_estados(df_menu)
+        elif opcao == '2':
+            consulta_detalhada(df_menu)
+        elif opcao == '3':
+            graficos_por_estado(df_menu)
+        elif opcao == '0':
+            print('Encerrando o programa. Até a próxima!')
+            break
+        else:
+            print('Opção inválida. Digite um número entre 0 e 3.')
+
+# --- Bloco Principal de Execução ---
+
+if __name__ == '__main__':
+    df_principal = None
+    try:
+        df_principal = carregar_ou_processar_dados(URL_ARQUIVO, CAMINHO_ARQUIVO_EXCEL, NOME_ABA_ALVO, CAMINHO_ARQUIVO_CSV)
+        if df_principal is not None:
+            exibir_estatisticas_validade(df_principal)
+            exibir_menu(df_principal)
+    except Exception as erro:
+        print(f'O programa foi encerrado devido a um erro crítico: {erro}')
